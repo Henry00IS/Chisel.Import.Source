@@ -3,11 +3,20 @@
     "rootNamespace": "",
     "references": [
         "com.chisel.core",
+        "AssetMetadataRuntime",
+        "AssetMetadataEditor",
         "Unity.Mathematics",
         "com.chisel.unity.components",
-        "com.chisel.import.source.vpktools"
+        "com.chisel.import.source.vpktools",
+        "Unity.Postprocessing.Runtime",
+        "com.aeternumgames.chisel.import.source.runtime",
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.RenderPipelines.Core.Editor",
+        "Unity.RenderPipelines.Universal.Runtime"
     ],
-    "includePlatforms": [],
+    "includePlatforms": [
+        "Editor"
+    ],
     "excludePlatforms": [],
     "allowUnsafeCode": false,
     "overrideReferences": false,
@@ -19,6 +28,16 @@
             "name": "com.aeternumgames.chisel.decals",
             "expression": "0.0.0",
             "define": "COM_AETERNUMGAMES_CHISEL_DECALS"
+        },
+        {
+            "name": "com.unity.postprocessing",
+            "expression": "3.0.0",
+            "define": "COM_UNITY_POSTPROCESSING"
+        },
+        {
+            "name": "com.unity.render-pipelines.universal",
+            "expression": "17.0.0",
+            "define": "COM_UNITY_RENDER_PIPELINES_UNIVERSAL"
         }
     ],
     "noEngineReferences": false

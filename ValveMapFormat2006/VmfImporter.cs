@@ -59,6 +59,13 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
                 //bool inPolygon = false; T3dPolygon polygon = null;
                 string[] closures = new string[64];
                 int depth = 0;
+
+                // Hammer wraps objects hidden in the editor in a `hidden { ... }` block. Its braces are
+                // counted but push no closure, so the contents parse as if written in place. They are
+                // flagged as hidden, because vbsp skips them.
+                bool[] closureIsHidden = new bool[64];
+                int braceDepth = 0;
+                int hiddenNesting = 0;
                 string line;
                 string previousLine = "";
                 bool justEnteredClosure = false;
@@ -74,8 +81,24 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
                     if (line.Length == 0) continue;
 
                     // parse closures and keep track of them.
-                    if (line[0] == '{') { closures[depth] = previousLine; depth++; justEnteredClosure = true; continue; }
-                    if (line[0] == '}') { depth--; closures[depth] = null; continue; }
+                    if (line[0] == '{')
+                    {
+                        var isHiddenWrapper = (previousLine == "hidden");
+                        closureIsHidden[braceDepth] = isHiddenWrapper;
+                        braceDepth++;
+                        if (isHiddenWrapper) hiddenNesting++;
+                        else { closures[depth] = previousLine; depth++; }
+                        // A `hidden` wrapper doesn't start a new object
+                        justEnteredClosure = !isHiddenWrapper;
+                        continue;
+                    }
+                    if (line[0] == '}')
+                    {
+                        braceDepth--;
+                        if (closureIsHidden[braceDepth]) hiddenNesting--;
+                        else { depth--; closures[depth] = null; }
+                        continue;
+                    }
 
                     // parse version info.
                     if (closures[0] == "versioninfo")
@@ -133,7 +156,7 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
                         // create a new solid and add it to the world.
                         if (justEnteredClosure)
                         {
-                            solid = new VmfSolid();
+                            solid = new VmfSolid { IsHidden = hiddenNesting > 0 };
                             world.Solids.Add(solid);
                         }
 
@@ -217,6 +240,16 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
                         }
                     }
 
+                    // parse world solid side displacement alphas.
+                    if (closures[0] == "world" && closures[1] == "solid" && closures[2] == "side" && closures[3] == "dispinfo" && closures[4] == "alphas" && closures[5] == null)
+                    {
+                        // parse displacement float rows.
+                        if (TryParseFloatRow(line, out key, out List<float> alphas))
+                        {
+                            displacement.Alphas.Add(alphas);
+                        }
+                    }
+
                     // parse world solid side displacement offsets.
                     if (closures[0] == "world" && closures[1] == "solid" && closures[2] == "side" && closures[3] == "dispinfo" && closures[4] == "offsets" && closures[5] == null)
                     {
@@ -243,11 +276,13 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
                         // create a new entity and add it to the world.
                         if (justEnteredClosure)
                         {
-                            entity = new VmfEntity();
+                            entity = new VmfEntity { IsHidden = hiddenNesting > 0 };
                             world.Entities.Add(entity);
                         }
 
-                        // parse entity properties.
+                        // parse entity properties, keeping the raw text too (VmfEntity.PropertyText).
+                        if (TryParseKeyText(line, out key, out var text))
+                            entity.PropertyText[key] = text;
                         if (TryParsekeyValue(line, out key, out value))
                         {
                             switch (key)
@@ -259,13 +294,20 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
                         }
                     }
 
+                    // parse entity connections.
+                    if (closures[0] == "entity" && closures[1] == "connections" && closures[2] == null)
+                    {
+                        if (TryParsekeyValue(line, out key, out value) && value is string connection)
+                            entity.Connections.Add(new VmfConnection(key, connection));
+                    }
+
                     // parse entity solid.
                     if (closures[0] == "entity" && closures[1] == "solid" && closures[2] == null)
                     {
                         // create a new solid and add it to the entity.
                         if (justEnteredClosure)
                         {
-                            solid = new VmfSolid();
+                            solid = new VmfSolid { IsHidden = hiddenNesting > 0 };
                             entity.Solids.Add(solid);
                         }
 
@@ -315,28 +357,34 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
         }
 
         /// <summary>
-        /// Tries to parse a key value line.
+        /// Splits a key/value line into the key and the value's text, as written.
         /// </summary>
-        /// <param name="line">The line (e.g. '"editorversion" "400"').</param>
-        /// <param name="key">The key that was found.</param>
-        /// <param name="value">The value that was found.</param>
-        /// <returns>True if successful else false.</returns>
-        private bool TryParsekeyValue(string line, out string key, out object value)
+        /// <param name="line">The line (e.g. '"targetname" "cable_1"').</param>
+        /// <returns>True if the line is a key/value pair else false.</returns>
+        private static bool TryParseKeyText(string line, out string key, out string text)
         {
             key = "";
-            value = null;
+            text = null;
 
             if (!line.Contains('"')) return false;
-            if (line.Count(c => c == '"') != 4) return false; // fixes 'ep1_c17_03.vmf' "rulescript" with newline in the value.
+            if (line.Count(c => c == '"') != 4) return false; // a value can hold a newline
             int idx = line.IndexOf('"', 1);
 
             key = line.Substring(1, idx - 1);
-            string rawvalue = line.Substring(idx + 3, line.Length - idx - 4);
+            text = line.Substring(idx + 3, line.Length - idx - 4);
+            return true;
+        }
+
+        private bool TryParsekeyValue(string line, out string key, out object value)
+        {
+            value = null;
+
+            if (!TryParseKeyText(line, out key, out var rawvalue)) return false;
             if (rawvalue.Length == 0) return false;
 
             string rawvalue_string = rawvalue;
-            rawvalue = rawvalue.Replace("--", "-"); // fixes 'd2_coast_05.vmf' with "-8 --64 -64" double negative.
-            rawvalue = System.Text.RegularExpressions.Regex.Replace(rawvalue, @"\s+", " "); // fixes 'd2_prison_07.vmf' having two spaces in a vector declaration.
+            rawvalue = rawvalue.Replace("--", "-"); // a vector can hold a double negative ("-8 --64 -64")
+            rawvalue = System.Text.RegularExpressions.Regex.Replace(rawvalue, @"\s+", " "); // or two spaces between its numbers
 
             int vi;
             float vf;
@@ -372,7 +420,7 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
                 return true;
             }
             // detect alternate vector3 definition.
-            else if (rawvalue.Count(c => c == ' ') == 2 && rawvalue.All(c => " e-.0123456789[]".Contains(c))) // "e" exponent occurs here fixing 'ep2_outland_07_barn.vmf'.
+            else if (rawvalue.Count(c => c == ' ') == 2 && rawvalue.All(c => " e-.0123456789[]".Contains(c))) // a number can carry an "e" exponent
             {
                 string[] values = rawvalue.Replace("[", "").Replace("]", "").Split(' ');
                 value = new VmfVector3(float.Parse(values[0], CultureInfo.InvariantCulture), float.Parse(values[1], CultureInfo.InvariantCulture), float.Parse(values[2], CultureInfo.InvariantCulture));
@@ -399,7 +447,7 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
         }
 
         /// <summary>
-        /// Tries the parse displacement vector rows.
+        /// Tries to parse displacement vector rows.
         /// </summary>
         /// <param name="line">The line (e.g. "row0" "0 0 1 0 0 1 0 0 1 0 0 -1 0 0 1").</param>
         /// <param name="key">The key that was found.</param>
@@ -429,7 +477,7 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
         }
 
         /// <summary>
-        /// Tries the parse displacement float rows.
+        /// Tries to parse displacement float rows.
         /// </summary>
         /// <param name="line">The line (e.g. "row0" "40 20 5 10 71.2452").</param>
         /// <param name="key">The key that was found.</param>

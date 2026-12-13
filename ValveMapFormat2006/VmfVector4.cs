@@ -25,7 +25,7 @@
 namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 {
     /// <summary>
-    /// Represents a Hammer Vector3.
+    /// Represents a Hammer Vector4.
     /// </summary>
     public class VmfVector4
     {
@@ -55,7 +55,7 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
         /// <param name="x">The x-coordinate of the vector.</param>
         /// <param name="y">The y-coordinate of the vector.</param>
         /// <param name="z">The z-coordinate of the vector.</param>
-        /// <param name="w">The z-coordinate of the vector.</param>
+        /// <param name="w">The w-coordinate of the vector.</param>
         public VmfVector4(float x, float y, float z, float w)
         {
             X = x;

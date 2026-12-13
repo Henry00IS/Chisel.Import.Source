@@ -4,11 +4,15 @@ This Unity package allows you to import VMF map files into Chisel as editable br
 
 ## Installation Instructions:
 
-After installing [Chisel](https://github.com/RadicalCSG/Chisel.Prototype), add the following line to your Unity Package Manager:
+After installing [Chisel](https://github.com/RadicalCSG/Chisel.Prototype), add the following lines to your Unity Package Manager, in this order:
 
 ![Unity Package Manager](https://user-images.githubusercontent.com/7905726/84954483-c82ba100-b0f5-11ea-9cd0-1cdc24ef2660.png)
 
+`https://github.com/LogicalError/com.chisel.import.source.vpktools.git`
+
 `https://github.com/Henry00IS/Chisel.Import.Source.git`
+
+The importer needs the Source VPK Tools package, which reads the game's files. Unity cannot install a package's git dependencies by itself, so it has to be added first.
 
 ## Import Examples:
 

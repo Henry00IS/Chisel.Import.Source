@@ -54,6 +54,49 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 			return SourceEngineUnits.Swizzle(inputV);
 		}
 
+		// DisplayProgressBar repaints the editor, which costs more than the work per solid, so it is throttled
+		const double kProgressIntervalSeconds = 0.1;
+		static readonly System.Diagnostics.Stopwatch s_ProgressTimer = System.Diagnostics.Stopwatch.StartNew();
+		static double s_NextProgressUpdate;
+
+		internal static void ReportProgress(string title, string message, int index, int total)
+		{
+#if UNITY_EDITOR
+			var now = s_ProgressTimer.Elapsed.TotalSeconds;
+			if (index > 0 && index < total - 1 && now < s_NextProgressUpdate)
+				return;
+			s_NextProgressUpdate = now + kProgressIntervalSeconds;
+			UnityEditor.EditorUtility.DisplayProgressBar(title, $"{message} ({index + 1} / {total})...", (total <= 0) ? 0f : index / (float)total);
+#endif
+		}
+
+		// Reading the texture loads it, and few materials are shared by many sides, so sizes are cached per import
+		const int kDefaultTextureSize = 256;
+		static readonly int kMainTexPropertyID = Shader.PropertyToID("_BaseMap");
+		static readonly Dictionary<Material, Vector2Int> s_TextureSizes = new();
+
+		/// <summary>Releases the material cache of the last import.</summary>
+		public static void ReleaseImportCaches() => s_TextureSizes.Clear();
+
+		static void GetTextureSize(Material material, out int width, out int height)
+		{
+			if (material == null)
+			{
+				width = height = kDefaultTextureSize;
+				return;
+			}
+			if (!s_TextureSizes.TryGetValue(material, out var size))
+			{
+				size = new Vector2Int(kDefaultTextureSize, kDefaultTextureSize);
+				if (material.HasProperty(kMainTexPropertyID) &&
+					material.mainTexture != null)
+					size = new Vector2Int(material.mainTexture.width, material.mainTexture.height);
+				s_TextureSizes[material] = size;
+			}
+			width = size.x;
+			height = size.y;
+		}
+
 		static decimal Sqrt(decimal x, decimal epsilon = 0.000000000000000001M)
 		{
 			var current = (decimal)math.sqrt((double)x);
@@ -130,6 +173,53 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 			return plane;
 		}
 
+		// Source axes to Unity axes in double precision (swaps y and z)
+		static double3 SwizzleD(VmfVector3 input) { return new double3(input.X, input.Z, input.Y); }
+
+		// 1.22 / 64, the same scale VmfPointsToUnityPlane uses
+		static readonly double kInvMeters = (double)(decimal)SourceEngineUnits.VmfInvMeters;
+
+		/// <summary>
+		/// The pivot of a brush: the average of its sides' plane points in Unity units, rounded to float before the
+		/// planes are made local to it (<see cref="LocalPlaneOf"/>), so the rounding cannot move the brush.
+		/// </summary>
+		public static float3 PivotOf(VmfSolid solid)
+		{
+			var sum = double3.zero;
+			foreach (var side in solid.Sides)
+				sum += SwizzleD(side.Plane.P1) + SwizzleD(side.Plane.P2) + SwizzleD(side.Plane.P3);
+			return (float3)(sum / (solid.Sides.Count * 3) * kInvMeters);
+		}
+
+		/// <summary>
+		/// A side's plane relative to the pivot, for ChiselBrushDefinition.SetPlanes: computed in double from the
+		/// side's points and rounded to float once. Oriented like <see cref="VmfPointsToUnityPlane"/>.
+		/// </summary>
+		public static float4 LocalPlaneOf(VmfPlane input, float3 pivot)
+		{
+			var origin = (double3)pivot;
+			var a = SwizzleD(input.P1) * kInvMeters - origin;
+			var b = SwizzleD(input.P2) * kInvMeters - origin;
+			var c = SwizzleD(input.P3) * kInvMeters - origin;
+			var normal = math.normalize(math.cross(b - a, c - a));
+			var sign = SourceEngineUnits.InvertPlanes ? -1.0 : 1.0;
+			return new float4((float3)(normal * sign), (float)(-math.dot(normal, b) * sign));
+		}
+
+		// Gives a brush its sides' planes, local to its pivot, with one surface per plane in side order
+		static float4[] GivePlanes(ChiselBrushComponent brush, VmfSolid solid, float3 pivot, ChiselSurface[] planeSurfaces)
+		{
+			var localPlanes = new float4[solid.Sides.Count];
+			for (int j = 0; j < localPlanes.Length; j++)
+				localPlanes[j] = LocalPlaneOf(solid.Sides[j].Plane, pivot);
+			brush.surfaceArray = new ChiselSurfaceArray();
+			brush.surfaceArray.EnsureSize(localPlanes.Length);
+			for (int j = 0; j < localPlanes.Length; j++)
+				brush.surfaceArray.surfaces[j] = planeSurfaces[j];
+			brush.definition.SetPlanes(localPlanes);
+			return localPlanes;
+		}
+
         /// <summary>
         /// Imports the specified world into the Chisel model.
         /// </summary>
@@ -142,26 +232,28 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
             HashSet<string> materialSearcherWarnings = new HashSet<string>();
 			List<DisplacementSide> DisplacementSurfaces = new List<DisplacementSide>();
 
+			s_TextureSizes.Clear();
+			var importStopwatch = System.Diagnostics.Stopwatch.StartNew();
+
+			// Brushes that aren't world geometry (triggers, clips, hints...) go to separate models
+			var brushModels = new VmfBrushModels(model != null ? model.transform.parent : null);
+			// The world (or an instance's world) never moves
+			if (model != null)
+				VmfBrushModels.SetStatic(model.gameObject, moves: false);
+
+			// The brush and surface of each side, for decals
+			var brushIndex = VmfBrushIndex.Begin(world);
+
 			// iterate through all world solids.
 			for (int i = 0; i < world.Solids.Count; i++)
             {
 #if UNITY_EDITOR
-                UnityEditor.EditorUtility.DisplayProgressBar("Chisel: Importing Source Engine Map (1/3)", "Converting Hammer Solids To Chisel Brushes (" + (i + 1) + " / " + world.Solids.Count + ")...", i / (float)world.Solids.Count);
+                ReportProgress("Chisel: Importing Source Engine Map (1/3)", "Converting Hammer Solids To Chisel Brushes", i, world.Solids.Count);
 #endif
 				try
 				{
 					VmfSolid solid = world.Solids[i];
-
-					// don't add triggers to the scene.
-					if (solid.Sides.Count > 0 && IsSpecialMaterial(solid.Sides[0].Material))
-						continue;
-
-					// HACK: Fix me in the future!
-					// HACK: Chisel doesn't support collision brushes yet- skip them completely!
-					if (solid.Sides.Count > 0 && IsInvisibleMaterial(solid.Sides[0].Material))
-						continue;
-					// HACK: Fix me in the future!
-
+					var (role, roleName) = VmfBrushContents.RoleOf(null, VmfBrushContents.SideMaterialsOf(solid), gameResources.GetMaterialContents);
 
 
 					// prepare for any displacements.
@@ -170,6 +262,7 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 					// prepare for uv calculations of clip planes after cutting.
 					var planes = new float4[solid.Sides.Count];
 					var planeSurfaces = new ChiselSurface[solid.Sides.Count];
+					var sideDrawn = new bool[solid.Sides.Count];
 
 					var center = Vector3.zero;
 					for (int j = 0; j < solid.Sides.Count; j++)
@@ -192,6 +285,7 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 					center = Swizzle(center) * SourceEngineUnits.VmfInvMeters;
 
 					bool enabled = true;
+
 					// compute all the sides of the brush that will be clipped.
 					for (int j = solid.Sides.Count; j-- > 0;)
 					{
@@ -204,36 +298,18 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 						//if (IsInvisibleMaterial(side.Material))
 						//pr.IsVisible = false;
 
-						Material material = null;
-
-						if (IsSkyboxMaterial(side.Material))
-						{
-							material = RenderSettings.skybox;
-						} else
-						// detect collision-only polygons.
-						if (IsInvisibleMaterial(side.Material))
-						{
-							material = ChiselProjectSettings.CollisionSurfacesMaterial;
-							//surface.DestinationFlags &= ~SurfaceDestinationFlags.RenderReceiveCastShadows;
-						} else
-						// detect excluded polygons.
-						if (IsExcludedMaterial(side.Material))
-						{
-							material = ChiselProjectSettings.ShadowOnlySurfacesMaterial;
-							//surface.DestinationFlags &= SurfaceDestinationFlags.CastShadows;
-							//surface.DestinationFlags |= SurfaceDestinationFlags.Collidable;
-						} else
-						{
-							// find the material in the unity project automatically.
-							material = gameResources.ImportVMT(side.Material);
-						}
+						// Only displacements blend a second layer; other faces get the material as vbsp patches it
+						Material material = FaceMaterial(gameResources, role, side, brushFace: side.Displacement == null);
+						// Decals can't go on a face a displacement replaces
+						sideDrawn[j] = side.Displacement == null && FaceKind(gameResources, role, side) == VmfFaceKind.Drawn;
 
 						// fallback to default material.
 						if (material == null)
 						{
+							// Each warning logs a stack trace, which is costly with many missing materials
 							//if (!side.Material.StartsWith("TOOLS"))
 								Debug.LogWarning($"Could not find the Material {side.Material}");
-							material = ChiselProjectSettings.DefaultFloorMaterial;
+							material = ChiselDefaultMaterials.Defaults.defaultFloorMaterial;
 						}
 
 						// create chisel surface for the clip.
@@ -258,94 +334,47 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 							DisplacementSurfaces.Add(new DisplacementSide { side = side, surface = surface, descriptionIndex = j });
 							enabled = false;
 
-							//surface = ChiselSurface.Create(ChiselProjectSettings.ShadowOnlySurfacesMaterial);
+							//surface = ChiselSurface.Create(ChiselDefaultMaterials.ForceShadowOnlySurfacesMaterial);
 						}
 						planeSurfaces[j] = surface;
 					}
 
 
 					// build a very large cube brush.
-					ChiselBrushComponent go = ChiselComponentFactory.Create<ChiselBrushComponent>($"Solid {solid.Id}", model);
+					ChiselBrushComponent go = CreateBrush(gameResources, brushModels, model, null, solid, role, roleName);
+
+					// vbsp skips solids hidden in Hammer, so they are imported inactive
+					if (solid.IsHidden) go.gameObject.SetActive(false);
+
 					// TODO: should output all sides that are not displaced, but visible
 					if (!enabled) go.enabled = false;
-					go.surfaceArray = new ChiselSurfaceArray();
-					go.surfaceArray.EnsureSize(planes.Length);
 
-					// cut all the clipping planes out of the brush in one go.
-					BrushMesh brushMesh;
-					BrushMeshFactory.CreateFromPlanes(planes, new Bounds(Vector3.zero, new Vector3(8192, 8192, 8192)), ref go.surfaceArray, out brushMesh);
-					if (brushMesh.polygons == null ||
-						brushMesh.polygons.Length == 0)
-						continue;
-					go.definition.BrushOutline = brushMesh;
-					var surfaceDefinitions = go.surfaceArray;
-					for (int j = 0; j < brushMesh.polygons.Length; j++)
-					{
-						surfaceDefinitions.surfaces[j] = planeSurfaces[brushMesh.polygons[j].descriptionIndex];
-				}
+					// The brush is defined by its planes; the CSG derives the outline from them
+					var pivot = PivotOf(solid);
+					var localPlanes = GivePlanes(go, solid, pivot, planeSurfaces);
 
-				int mainTex = Shader.PropertyToID("_MainTex");
 					for (int j = solid.Sides.Count; j-- > 0;)
 					{
 						VmfSolidSide side = solid.Sides[j];
 						var surface = planeSurfaces[j];
-						var material = surface.RenderMaterial;
 
-						// calculate the texture coordinates.
-						int w = 256;
-						int h = 256;
-						if (material != null &&
-							material.HasProperty(mainTex) &&
-							material.mainTexture != null)
-						{
-							w = material.mainTexture.width;
-							h = material.mainTexture.height;
-						}
-
-						var clip = new Plane(planes[j].xyz, planes[j].w);
-						CalculateTextureCoordinates(go, unfixedOrigin, surface, clip, w, h, side.UAxis, side.VAxis);
+						// calculate the texture coordinates against the local plane; displacements are built in world
+						// space, against the world plane
+						GetTextureSize(surface.RenderMaterial, out int w, out int h);
+						if (side.Displacement != null)
+							CalculateTextureCoordinates(go, unfixedOrigin, surface, new Plane(planes[j].xyz, planes[j].w), w, h, side.UAxis, side.VAxis, float3.zero);
+						else
+							CalculateTextureCoordinates(go, unfixedOrigin, surface, new Plane(localPlanes[j].xyz, localPlanes[j].w), w, h, side.UAxis, side.VAxis, pivot);
 					}
 
-					// build displacements.
-					foreach (DisplacementSide displacement in DisplacementSurfaces)
-					{
-						// find the brush mesh polygon:
-						for (int polyidx = 0; polyidx < brushMesh.polygons.Length; polyidx++)
-						{
-							if (brushMesh.polygons[polyidx].descriptionIndex != displacement.descriptionIndex)
-								continue;
+					// null when the planes make no valid brush
+					var outline = go.definition.Validate() ? go.definition.BrushOutline : null;
 
-							// find the polygon plane.
-							Plane plane = new(brushMesh.planes[polyidx].xyz, brushMesh.planes[polyidx].w);
+					BuildDisplacements(go, outline, planes, pivot, DisplacementSurfaces);
 
-							// find all vertices that belong to this polygon:
-							List<Vector3> vertices = new();
-							{
-								var polygon = brushMesh.polygons[polyidx];
-								var firstEdge = polygon.firstEdge;
-								var edgeCount = polygon.edgeCount;
-								var lastEdge = firstEdge + edgeCount;
-								for (int e = firstEdge; e < lastEdge; e++)
-								{
-									vertices.Add(brushMesh.vertices[brushMesh.halfEdges[e].vertexIndex]);
-								}
-							}
+					go.transform.position += (Vector3)pivot;
+					brushIndex.Add(solid, go, outline, sideDrawn);
 
-							// build displacement:
-							BuildDisplacementSurface(go, displacement.side, displacement.surface, vertices, plane);
-							surfaceDefinitions.surfaces[displacement.descriptionIndex] = ChiselSurface.Create(ChiselProjectSettings.ShadowOnlySurfacesMaterial);
-
-							break;
-						}
-					}
-
-					for (int j = 0; j < brushMesh.polygons.Length; j++)
-					{
-						surfaceDefinitions.surfaces[j] = planeSurfaces[brushMesh.polygons[j].descriptionIndex];
-					}
-
-					// finalize the brush by snapping planes and centering the pivot point.
-					go.transform.position += brushMesh.CenterAndSnapPlanes(ref surfaceDefinitions);
                 foreach (Transform child in go.transform)
                     child.position -= go.transform.position;
 
@@ -357,52 +386,29 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 				}
 			}
 
+			var solidsLoopSeconds = importStopwatch.Elapsed.TotalSeconds;
+
             // iterate through all entities.
             for (int e = 0; e < world.Entities.Count; e++)
             {
 #if UNITY_EDITOR
-                UnityEditor.EditorUtility.DisplayProgressBar("Chisel: Importing Source Engine Map (2/3)", "Converting Hammer Entities To Chisel Brushes (" + (e + 1) + " / " + world.Entities.Count + ")...", e / (float)world.Entities.Count);
+                ReportProgress("Chisel: Importing Source Engine Map (2/3)", "Converting Hammer Entities To Chisel Brushes", e, world.Entities.Count);
 #endif
 				try
-				{ 
+				{
 					VmfEntity entity = world.Entities[e];
-
-					// skip entities that chisel can't handle.
-					switch (entity.ClassName)
-					{
-						case "func_areaportal":
-						case "func_areaportalwindow":
-						case "func_capturezone":
-						case "func_changeclass":
-						case "func_combine_ball_spawner":
-						case "func_dustcloud":
-						case "func_dustmotes":
-						case "func_nobuild":
-						case "func_nogrenades":
-						case "func_occluder":
-						case "func_precipitation":
-						case "func_proprespawnzone":
-						case "func_regenerate":
-						case "func_respawnroom":
-						case "func_smokevolume":
-						case "func_viscluster":
-							continue;
-					}
+					var isWater = string.Equals(entity.ClassName, "func_water_analog", StringComparison.OrdinalIgnoreCase);
+					var waterMaterialName = isWater ? entity.GetText("WaterMaterial") : null;
+					var waterMaterial = !string.IsNullOrEmpty(waterMaterialName)
+						? gameResources.ImportVMT(waterMaterialName, brushFace: true)
+						: null;
 
 					// iterate through all entity solids.
 					for (int i = 0; i < entity.Solids.Count; i++)
 					{
 						VmfSolid solid = entity.Solids[i];
-
-						// don't add triggers to the scene.
-						if (solid.Sides.Count > 0 && IsSpecialMaterial(solid.Sides[0].Material))
-							continue;
-
-						// HACK: Fix me in the future!
-						// HACK: Chisel doesn't support collision brushes yet- skip them completely!
-						if (solid.Sides.Count > 0 && IsInvisibleMaterial(solid.Sides[0].Material))
-							continue;
-						// HACK: Fix me in the future!
+						var waterSurfaceSide = isWater ? WaterSurfaceSideIndex(solid) : -1;
+						var (role, roleName) = VmfBrushContents.RoleOf(entity.ClassName, VmfBrushContents.SideMaterialsOf(solid), gameResources.GetMaterialContents);
 
 						var center = Vector3.zero;
 						for (int j = 0; j < solid.Sides.Count; j++)
@@ -427,6 +433,9 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 						// prepare for uv calculations of clip planes after cutting.
 						var planes = new float4[solid.Sides.Count];
 						var planeSurfaces = new ChiselSurface[solid.Sides.Count];
+						var sideDrawn = new bool[solid.Sides.Count];
+						// prepare for any displacements.
+						DisplacementSurfaces.Clear();
 						// clip all the sides out of the brush.
 						for (int j = solid.Sides.Count; j-- > 0;)
 						{
@@ -439,36 +448,28 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 							//if (IsInvisibleMaterial(side.Material))
 							//    pr.IsVisible = false;
 
-							Material material = null;
-
-							if (IsSkyboxMaterial(side.Material))
+							Material material;
+							if (isWater)
 							{
-								material = RenderSettings.skybox;
+								// Only the upper horizontal face of a func_water_analog gets its WaterMaterial;
+								// the other faces only define the volume
+								var isSurface = j == waterSurfaceSide;
+								material = isSurface ? waterMaterial : ChiselDefaultMaterials.Defaults.userHiddenSurfacesMaterial;
+								sideDrawn[j] = isSurface;
 							} else
-							// detect collision-only polygons.
-							if (IsInvisibleMaterial(side.Material))
 							{
-								material = ChiselProjectSettings.CollisionSurfacesMaterial;
-								//surface.DestinationFlags &= ~SurfaceDestinationFlags.RenderReceiveCastShadows;
-							} else
-							// detect excluded polygons.
-							if (IsExcludedMaterial(side.Material))
-							{
-								material = ChiselProjectSettings.ShadowOnlySurfacesMaterial;
-								//surface.DestinationFlags &= SurfaceDestinationFlags.CastShadows;
-								//surface.DestinationFlags |= SurfaceDestinationFlags.Collidable;
-							} else
-							{ 
-								// find the material in the unity project automatically.
-								material = gameResources.ImportVMT(side.Material);
+								// As on world brushes. vbsp doesn't compile displacements on entity brushes
+								// (DispGetFaceInfo), but they are imported as Hammer shows them.
+								material = FaceMaterial(gameResources, role, side, brushFace: side.Displacement == null);
+								sideDrawn[j] = side.Displacement == null && FaceKind(gameResources, role, side) == VmfFaceKind.Drawn;
 							}
-							
+
 							// fallback to default material.
 							if (material == null)
 							{
 								//if (!side.Material.StartsWith("TOOLS"))
 									Debug.LogWarning($"Could not find the Material {side.Material}");
-								material = ChiselProjectSettings.DefaultFloorMaterial;
+								material = ChiselDefaultMaterials.Defaults.defaultFloorMaterial;
 							}
 
 							// create chisel surface for the clip.
@@ -484,46 +485,54 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 							*/
 							planes[j] = new float4(clip.normal, clip.distance);
 							planeSurfaces[j] = surface;
+
+							// keep track of the surface used to cut the mesh
+							if (!isWater && side.Displacement != null)
+								DisplacementSurfaces.Add(new DisplacementSide { side = side, surface = surface, descriptionIndex = j });
 						}
 
-						ChiselBrushComponent go = ChiselComponentFactory.Create<ChiselBrushComponent>($"Solid {solid.Id}", model);
-						go.surfaceArray = new ChiselSurfaceArray();
-						go.surfaceArray.EnsureSize(planes.Length);
+						ChiselBrushComponent go = CreateBrush(gameResources, brushModels, model, entity, solid, role, roleName);
 
-						// cut all the clipping planes out of the brush in one go.
-						BrushMesh brushMesh;
-						BrushMeshFactory.CreateFromPlanes(planes, new Bounds(Vector3.zero, new Vector3(8192, 8192, 8192)), ref go.surfaceArray, out brushMesh);
-						go.definition.BrushOutline = brushMesh;
-						var surfaceDefinitions = go.surfaceArray;
+						// vbsp skips hidden solids and entities, so they are imported inactive, per brush
+						// since a shared func_detail model can't carry it per entity
+						var hidden = solid.IsHidden || entity.IsHidden;
+						if (hidden) go.gameObject.SetActive(false);
 
-						for (int j = 0; j < brushMesh.polygons.Length; j++)
+						// Displacement brushes are kept out of the CSG
+						if (DisplacementSurfaces.Count > 0)
 						{
-							surfaceDefinitions.surfaces[j] = planeSurfaces[brushMesh.polygons[j].descriptionIndex];
-					}
+							go.enabled = false;
+							if (!hidden)
+								Debug.LogWarning($"Source map import: displacement found on a(n) {entity.ClassName} entity (entity {entity.Id}, solid {solid.Id}), " +
+												 "which vbsp does not compile; imported as Hammer shows it");
+						}
 
-					int mainTex = Shader.PropertyToID("_MainTex");
+						// The brush is defined by its planes
+						var pivot = PivotOf(solid);
+						var localPlanes = GivePlanes(go, solid, pivot, planeSurfaces);
+
 					for (int j = solid.Sides.Count; j-- > 0;)
                     {
                         VmfSolidSide side = solid.Sides[j];
 						var surface = planeSurfaces[j];
-						var material = surface.RenderMaterial;
 
-                        // calculate the texture coordinates.
-                        int w = 256;
-                        int h = 256;
-						if (material != null &&
-						    material.HasProperty(mainTex) &&
-					        material.mainTexture != null)
-                        {
-                            w = material.mainTexture.width;
-                            h = material.mainTexture.height;
-                        }
-						var clip = new Plane(planes[j].xyz, planes[j].w);
-                        CalculateTextureCoordinates(go, center, surface, clip, w, h, side.UAxis, side.VAxis);
+                        // calculate the texture coordinates against the local plane; displacements against the world plane
+                        GetTextureSize(surface.RenderMaterial, out int w, out int h);
+                        if (!isWater && side.Displacement != null)
+                            CalculateTextureCoordinates(go, unfixedOrigin, surface, new Plane(planes[j].xyz, planes[j].w), w, h, side.UAxis, side.VAxis, float3.zero);
+                        else
+                            CalculateTextureCoordinates(go, center, surface, new Plane(localPlanes[j].xyz, localPlanes[j].w), w, h, side.UAxis, side.VAxis, pivot);
                     }
 
-                    // finalize the brush by snapping planes and centering the pivot point.
-                    go.transform.position += brushMesh.CenterAndSnapPlanes(ref surfaceDefinitions);
+                    // null when the planes make no valid brush
+                    var outline = go.definition.Validate() ? go.definition.BrushOutline : null;
+                    BuildDisplacements(go, outline, planes, pivot, DisplacementSurfaces);
+                    go.transform.position += (Vector3)pivot;
+                    brushIndex.Add(solid, go, outline, sideDrawn);
+
+                    // the displacements were built in world space and moved along with the brush
+                    foreach (Transform child in go.transform)
+                        child.position -= go.transform.position;
 
                     // detail brushes that do not affect the CSG world.
                     //if (entity.ClassName == "func_detail")
@@ -538,9 +547,66 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 					Debug.LogException(ex);
 				}
 			}
-        }
 
-        private static void CalculateTextureCoordinates(ChiselBrushComponent pr, Vector3 unfixedOrigin, ChiselSurface surface, Plane clip, int textureWidth, int textureHeight, VmfAxis UAxis, VmfAxis VAxis)
+			var totalSeconds = importStopwatch.Elapsed.TotalSeconds;
+			Debug.Log($"Source map import (world brushes): {totalSeconds:0.0}s total" +
+					  ((world.Solids.Count > 0) ? $" ({solidsLoopSeconds * 1000.0 / world.Solids.Count:0.0} ms/solid)" : "") +
+					  $" - {world.Solids.Count} solids, {world.Entities.Count} entity brushes, {s_TextureSizes.Count} materials");
+		}
+
+		// Builds the brush's displacements in world space, before the brush is moved to its pivot. The replaced faces
+		// only cast shadows.
+		static void BuildDisplacements(ChiselBrushComponent go, BrushMesh outline, float4[] planes, float3 pivot, List<DisplacementSide> displacements)
+		{
+			foreach (DisplacementSide displacement in displacements)
+			{
+				if (outline?.polygons == null)
+					break;
+				for (int polyidx = 0; polyidx < outline.polygons.Length; polyidx++)
+				{
+					var polygon = outline.polygons[polyidx];
+					if (polygon.descriptionIndex != displacement.descriptionIndex)
+						continue;
+
+					Plane plane = new(planes[displacement.descriptionIndex].xyz, planes[displacement.descriptionIndex].w);
+					List<Vector3> vertices = new();
+					for (int e = polygon.firstEdge; e < polygon.firstEdge + polygon.edgeCount; e++)
+						vertices.Add(outline.vertices[outline.halfEdges[e].vertexIndex] + pivot);
+
+					BuildDisplacementSurface(go, displacement.side, displacement.surface, vertices, plane);
+					go.surfaceArray.surfaces[displacement.descriptionIndex] = ChiselSurface.Create(ChiselDefaultMaterials.Defaults.forceShadowOnlySurfacesMaterial);
+					break;
+				}
+			}
+		}
+
+		/// <summary>The upper horizontal face of a func_water_analog brush, drawn as its water surface.</summary>
+		internal static int WaterSurfaceSideIndex(VmfSolid solid)
+		{
+			if (solid == null || solid.Sides == null)
+				return -1;
+
+			var best = -1;
+			var bestHeight = float.NegativeInfinity;
+			for (int i = 0; i < solid.Sides.Count; i++)
+			{
+				var plane = solid.Sides[i].Plane;
+				var min = Mathf.Min(plane.P1.Z, Mathf.Min(plane.P2.Z, plane.P3.Z));
+				var max = Mathf.Max(plane.P1.Z, Mathf.Max(plane.P2.Z, plane.P3.Z));
+				if (max - min > 0.01f)
+					continue;
+				var height = (plane.P1.Z + plane.P2.Z + plane.P3.Z) / 3.0f;
+				if (height <= bestHeight)
+					continue;
+				best = i;
+				bestHeight = height;
+			}
+			return best;
+		}
+
+        // clip is the face's plane in texture space, and pivot is that space's origin in the world. Source projects
+        // world positions, so the pivot is added to each axis's offset.
+        private static void CalculateTextureCoordinates(ChiselBrushComponent pr, Vector3 unfixedOrigin, ChiselSurface surface, Plane clip, int textureWidth, int textureHeight, VmfAxis UAxis, VmfAxis VAxis, float3 pivot)
 		{
 			var localToPlaneSpace = MathExtensions.GenerateLocalToPlaneSpaceMatrix(new float4(clip.normal, clip.distance));
 			var planeSpaceToLocal = math.inverse(localToPlaneSpace);
@@ -568,8 +634,8 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 
 			uVector /= SourceEngineUnits.VmfInvMeters;
 			vVector /= SourceEngineUnits.VmfInvMeters;
-			var umatrix = new double4(uVector, uoffset) * uscale;
-			var vmatrix = new double4(vVector, voffset) * vscale;
+			var umatrix = new double4(uVector, uoffset + math.dot((double3)uVector, (double3)pivot)) * uscale;
+			var vmatrix = new double4(vVector, voffset + math.dot((double3)vVector, (double3)pivot)) * vscale;
 		
 
 			var matTex = Matrix4x4.identity;
@@ -616,64 +682,131 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
             return false;
 		}
 
-		/// <summary>
-		/// Determines whether the specified name is a skybox material, these brushes will use the environment skybox.
-		/// </summary>
-		/// <param name="name">The name of the material.</param>
-		/// <returns><c>true</c> if the specified name is a special material; otherwise, <c>false</c>.</returns>
-		private static bool IsSkyboxMaterial(string name)
+		// What a face produces in Source, from its material
+		static VmfFaceKind FaceKind(GameResources gameResources, VmfBrushRole role, VmfSolidSide side)
 		{
-			switch (name.ToUpperInvariant().Replace('\\', '/'))
+			return VmfBrushContents.FaceKindOf(role, gameResources.GetMaterialContents(side.Material));
+		}
+
+		// The material for a face, by its kind (VmfBrushContents.FaceKindOf)
+		static Material FaceMaterial(GameResources gameResources, VmfBrushRole role, VmfSolidSide side, bool brushFace)
+		{
+			var kind = FaceKind(gameResources, role, side);
+			// find the material in the unity project automatically.
+			if (ImportsItsMaterial(kind))
+				return gameResources.ImportVMT(side.Material, brushFace: brushFace);
+			switch (kind)
 			{
-				case "TOOLS/TOOLSSKYBOX":
-				case "TOOLS/TOOLS2DSKYBOX":
-					return true;
+				case VmfFaceKind.Sky:        return SkyFaceMaterial(RenderSettings.skybox);
+				case VmfFaceKind.Collision:  return ChiselDefaultMaterials.Defaults.collisionSurfacesMaterial;
+				case VmfFaceKind.ShadowOnly: return ChiselDefaultMaterials.Defaults.forceShadowOnlySurfacesMaterial;
+				default:                     return ChiselDefaultMaterials.Defaults.userHiddenSurfacesMaterial;
 			}
-			return false;
+		}
+
+		// Whether a face of this kind uses its own imported material rather than a built-in one
+		static bool ImportsItsMaterial(VmfFaceKind kind)
+		{
+			return kind != VmfFaceKind.Sky && kind != VmfFaceKind.Collision && kind != VmfFaceKind.ShadowOnly && kind != VmfFaceKind.Hidden;
 		}
 
 		/// <summary>
-		/// Determines whether the specified name is a special material, these brush will not be
-		/// imported into Chisel.
+		/// The materials <see cref="Import"/> will request for this world's brushes, in the same order, so they can be
+		/// prepared together (GameResources.PrepareMaterials).
 		/// </summary>
-		/// <param name="name">The name of the material.</param>
-		/// <returns><c>true</c> if the specified name is a special material; otherwise, <c>false</c>.</returns>
-		private static bool IsSpecialMaterial(string name)
-        {
-            switch (name.ToUpperInvariant().Replace('\\', '/'))
-            {
-                case "TOOLS/TOOLSTRIGGER":
-                case "TOOLS/TOOLSBLOCK_LOS":
-                case "TOOLS/TOOLSBLOCKBULLETS":
-                case "TOOLS/TOOLSBLOCKBULLETS2":
-                case "TOOLS/TOOLSBLOCKSBULLETSFORCEFIELD": // did the wiki have a typo or is BLOCKS truly plural?
-                case "TOOLS/TOOLSBLOCKLIGHT":
-                case "TOOLS/TOOLSCLIMBVERSUS":
-                case "TOOLS/TOOLSHINT":
-                case "TOOLS/TOOLSINVISIBLE":
-                case "TOOLS/TOOLSINVISIBLENONSOLID":
-                case "TOOLS/TOOLSINVISIBLELADDER":
-                case "TOOLS/TOOLSINVISMETAL":
-                case "TOOLS/TOOLSNODRAWROOF":
-                case "TOOLS/TOOLSNODRAWWOOD":
-                case "TOOLS/TOOLSNODRAWPORTALABLE":
-                case "TOOLS/TOOLSSKIP":
-                case "TOOLS/TOOLSFOG":
-                case "TOOLS/TOOLSSKYBOX":
-                case "TOOLS/TOOLS2DSKYBOX":
-                case "TOOLS/TOOLSSKYFOG":
-                case "TOOLS/TOOLSFOGVOLUME":
-				case "TOOLS/TOOLS_XOGVOLUME":
-					return true;
-            }
-            return false;
-        }
+		public static List<(string material, bool isSprite, bool brushFace)> MaterialRequests(GameResources gameResources, VmfWorld world)
+		{
+			var requests = new List<(string material, bool isSprite, bool brushFace)>();
+			foreach (var solid in world.Solids)
+			{
+				var (role, _) = VmfBrushContents.RoleOf(null, VmfBrushContents.SideMaterialsOf(solid), gameResources.GetMaterialContents);
+				for (int j = solid.Sides.Count; j-- > 0;)
+				{
+					var side = solid.Sides[j];
+					if (ImportsItsMaterial(FaceKind(gameResources, role, side)))
+						requests.Add((side.Material, false, side.Displacement == null));
+				}
+			}
+			foreach (var entity in world.Entities)
+			{
+				if (string.Equals(entity.ClassName, "func_water_analog", StringComparison.OrdinalIgnoreCase))
+				{
+					var waterMaterialName = entity.GetText("WaterMaterial");
+					if (!string.IsNullOrEmpty(waterMaterialName))
+						requests.Add((waterMaterialName, false, true));
+					continue;
+				}
+				foreach (var solid in entity.Solids)
+				{
+					var (role, _) = VmfBrushContents.RoleOf(entity.ClassName, VmfBrushContents.SideMaterialsOf(solid), gameResources.GetMaterialContents);
+					for (int j = solid.Sides.Count; j-- > 0;)
+					{
+						var side = solid.Sides[j];
+						if (ImportsItsMaterial(FaceKind(gameResources, role, side)))
+							requests.Add((side.Material, false, side.Displacement == null));
+					}
+				}
+			}
+			return requests;
+		}
+
+		/// <summary>
+		/// The material for sky faces, which render and collide but cast no shadows, so they don't block light in a bake
+		/// (<see cref="SurfaceDestinationFlagsExtensions.Normalize"/>). Existing surface metadata is kept.
+		/// </summary>
+		public static Material SkyFaceMaterial(Material skybox)
+		{
+			var material = MaterialImporter.SkyFaceMaterialOf(skybox);
+			if (material == null || !UnityEditor.EditorUtility.IsPersistent(material) || material.HasMetadataOfType<ChiselSurfaceMetadata>())
+				return material;
+
+			var metadata = material.AddMetadataOfType<ChiselSurfaceMetadata>();
+			if (metadata == null)
+				return material;
+			metadata.destinationFlags = SurfaceDestinationFlags.Renderable | SurfaceDestinationFlags.Collidable;
+			UnityEditor.EditorUtility.SetDirty(metadata);
+			UnityEditor.AssetDatabase.SaveAssetIfDirty(material);
+			return material;
+		}
+
+		// World and entity brushes are named after their contents ("Glass 247412"); other brushes go to the model for
+		// their role, named after it ("Clip 1234"), with default contents.
+		static ChiselBrushComponent CreateBrush(GameResources gameResources, VmfBrushModels brushModels, ChiselModelComponent world,
+												VmfEntity entity, VmfSolid solid, VmfBrushRole role, string roleName)
+		{
+			if (role != VmfBrushRole.World && role != VmfBrushRole.Entity)
+			{
+				var roleModel = brushModels.ModelFor(role, roleName, entity, solid);
+				var roleBrush = ChiselComponentFactory.Create<ChiselBrushComponent>($"{roleName} {solid.Id}", roleModel);
+				VmfBrushModels.SameStatic(roleModel.gameObject, roleBrush.gameObject);
+				return roleBrush;
+			}
+
+			var model = (role == VmfBrushRole.World) ? world : brushModels.ModelFor(role, roleName, entity, solid);
+			var (contents, contentsName) = VmfBrushContents.Of(solid, gameResources);
+			var brush = ChiselComponentFactory.Create<ChiselBrushComponent>($"{contentsName} {solid.Id}", model);
+			brush.Contents = contents;
+			VmfBrushModels.SameStatic(model.gameObject, brush.gameObject);
+			return brush;
+		}
+
+		/// <summary>
+		/// A displacement vertex's colour: white, with the painted alpha (0..255) as the blend weight of the
+		/// second layer. Unpainted displacements are 0, showing only the first layer.
+		/// </summary>
+		public static Color DisplacementVertexColor(VmfSolidSideDisplacement displacement, int row, int column)
+		{
+			var alphas = displacement.Alphas;
+			var alpha = (row < alphas.Count && column < alphas[row].Count) ? alphas[row][column] : 0.0f;
+			return new Color(1, 1, 1, Mathf.Clamp01(alpha / 255.0f));
+		}
 
 		private static void BuildDisplacementSurface(ChiselBrushComponent go, VmfSolidSide side, ChiselSurface surface, List<Vector3> vertices, Plane plane)
         {
             // create a new game object for the displacement.
             GameObject dgo = new GameObject("Displacement");
             dgo.transform.parent = go.transform;
+            VmfBrushModels.SameStatic(go.gameObject, dgo);
             MeshRenderer meshRenderer = dgo.AddComponent<MeshRenderer>();
             meshRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.TwoSided;
 			MeshFilter meshFilter = dgo.AddComponent<MeshFilter>();
@@ -726,6 +859,7 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 
 			var meshVertices = new Vector3[power * power];
 			var meshUVs = new Vector2[power * power];
+			var meshColors = new Color[power * power];
 
 			var faceNormal = -plane.normal;
 			for (int v = 0, x = 0; x < power ; x++)
@@ -747,6 +881,7 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 					var distance = distances[z];
 					meshVertices[v] = vertex + ((result + (normal * distance)) * SourceEngineUnits.VmfInvMeters) + (offset * SourceEngineUnits.VmfInvMeters);
 					meshUVs[v] = uvmatrix.MultiplyPoint(vertex);
+					meshColors[v] = DisplacementVertexColor(side.Displacement, x, z);
 				}
 			}
 
@@ -773,6 +908,7 @@ namespace AeternumGames.Chisel.Import.Source.ValveMapFormat2006
 
 			mesh.SetVertices(meshVertices);
             mesh.SetUVs(0, meshUVs);
+            mesh.SetColors(meshColors);
             mesh.SetTriangles(meshTriangles, 0);
 
             // center the mesh.
